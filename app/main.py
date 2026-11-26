@@ -104,7 +104,14 @@ async def duplicate_handler(_: Request, exc: DuplicateError) -> JSONResponse:
 
 @app.exception_handler(ConflictError)
 async def conflict_handler(_: Request, exc: ConflictError) -> JSONResponse:
-    return JSONResponse(status_code=409, content={"detail": str(exc)})
+    content: dict[str, object] = {"detail": str(exc)}
+    code = getattr(exc, "code", None)
+    if code:
+        content["code"] = code
+    details = getattr(exc, "details", None) or {}
+    if details:
+        content.update(jsonable_encoder(details))
+    return JSONResponse(status_code=409, content=content)
 
 
 @app.exception_handler(OrderNotIssuedError)

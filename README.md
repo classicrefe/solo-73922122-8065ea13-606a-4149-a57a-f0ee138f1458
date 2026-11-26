@@ -12,6 +12,11 @@
 - **封路原子检查**：提交拟封通道和起止分钟后，以所有未结单引导单及其最新报到（无报到则用起点/出发分钟）逐一试算。若有单无法按时到达，返回 `blocked_order_ids` 等受阻详情和 `409`，**不写入新封闭、不改写现有路线，维持原封闭安排**。
 - **生效后改线**：全部可到达时封闭生效，服务会重算并保存各在途单的新路线。查询原引导单可得到分段通道、每段通行时刻、合法等候区间和路线历史。
 - **预演接口**：`POST /api/closures/evaluate` 只试算、不写入，始终以 `effective` / `would_apply` 表示是否可生效。
+- **并发报到不互斥**：续走路线在全局状态锁之外按快照计算。两位馆员为不同单据报到时，一单停在“计算续走路线”上不会阻塞另一单报到或查单；同一单的较晚报倒也可以先提交。
+- **生效时复核**：报到在“提交生效”的短临界区里按当前状态复核——分钟早于当前最新报到则退回 `409`（`code=stale_check_in`）；若计算期间点位/通道/封闭安排有变化，则按生效时的安排重算续走路线后再写入。
+- **一次更新一个一致快照**：`latest_report`、`current_route`、`check_ins` 与 `route_history` 在同一临界区一起提交；查单在锁内取深拷贝，不会读到跨更新的拼接状态。
+- **重置隔离在途报到**：每次 `reset`（含 `POST /api/demo/seed`）都会推进存储代次。重置前已在计算、尚未生效的报到提交时一律退回 `409`（`code=order_state_expired`），并同时校验单据对象身份；即使 `GD-0001` 被新单重用，旧报到也不会写入新单。
+- **封路仍核对全部在途单**：封路试算与生效在同一临界区原子完成，逐单使用当时最新报到（无报到用起点/出发分钟），期间不会插入报到提交。
 
 ## 用 Docker Compose 启动并演示
 
@@ -58,15 +63,63 @@ pip install -r requirements-dev.txt
 
 uvicorn app.main:app --reload --port 8000
 python scripts/demo.py --base-url http://127.0.0.1:8000
+bash scripts/try_checkins.sh                 # 可直接试跑的报到/退回/封路改线请求
 pytest -q
 ```
 
-本仓库交付前已在隔离虚拟环境中运行：
+并发专题自测（用事件把“先发出的较早报到”挡在路线计算中，确定性验证交错）：
+
+```bash
+pytest tests/test_concurrency.py -v
+```
+
+覆盖：不同单据报到互不阻塞、同一单较晚分钟先办完后较早报到被退回、
+查单三字段同属一次更新、封路与计算交错时按生效时封闭安排续走、
+封路核对全部在途单、重置后单号重用也不接收旧报到。
+
+本仓库最近一次交付前实测：
 
 ```text
-12 passed
+18 passed
 DEMO PASSED: 发单、报到、受阻回滚、封闭后改线、等候与结单均符合预期。
 ```
+
+另对真实 Uvicorn 进程做了 HTTP 并发压测：12 单并行报到 + 并发查单全部
+200 且无撕裂；同一单 60 个乱序分钟报到严格线性一致（落库数 == 200 数、
+最新报到 == 已接受最大分钟、历史分钟单调）；封路一次拦截全部 13 个在途单；
+多轮随机 check-in / closure / reset 竞争 fuzz 未出现不变量破坏或预期外异常。
+
+## 直接试跑：报到请求
+
+`docker compose up --build` 后（或本地 `uvicorn app.main:app --port 8000` 后），
+另开终端执行 `bash scripts/try_checkins.sh`，或逐条粘贴：
+
+```bash
+# 重置并铺演示地图（会重置全部数据）
+curl -X POST http://127.0.0.1:8000/api/demo/seed
+
+# 发单 -> GD-0001
+curl -X POST http://127.0.0.1:8000/api/guide-orders \
+  -H 'Content-Type: application/json' \
+  -d '{"start_point_id":"south_gate","departure_minute":0,
+       "destination_point_id":"north_hall","deadline_minute":35}'
+
+# 报到（核心请求）
+curl -X POST http://127.0.0.1:8000/api/guide-orders/GD-0001/check-ins \
+  -H 'Content-Type: application/json' \
+  -d '{"point_id":"central_hall","minute":8,"reporter":"馆员甲"}'
+
+# 查单：latest_report / current_route / route_history 属于同一次更新
+curl http://127.0.0.1:8000/api/guide-orders/GD-0001
+
+# 较早的 7 分报到此时会被退回：HTTP 409, code=stale_check_in
+curl -i -X POST http://127.0.0.1:8000/api/guide-orders/GD-0001/check-ins \
+  -H 'Content-Type: application/json' \
+  -d '{"point_id":"central_hall","minute":7}'
+```
+
+并发场景的时序由 `tests/test_concurrency.py` 固定（路线计算闸门 + 线程），
+手工 curl 很难稳定复现“一单仍在算”的窗口。
 
 ## 主要接口
 
@@ -193,5 +246,5 @@ curl http://127.0.0.1:8000/api/guide-orders/GD-0002/route
 - 服务不引入真实时钟；“当时”由请求中的报到分钟和单据状态表达，所有未结单都会参与封闭检查。
 - 分钟按单日 `0..1440` 的整数分钟建模；不支持小数分钟。
 - 如果等候点位于一条长通道中间，需要把该通道按位置拆成两条带各自通行分钟数的通道；仅有总通行分钟数无法推断到达中间点的时刻。
-- 未实现鉴权、多馆员协作锁、持久化数据库和跨日排班。
-- 本交付环境没有可用的 Docker CLI/守护进程，因此未能在该环境实际执行 `docker compose up --build`；已验证 Compose YAML 可解析、Dockerfile 使用标准 `python:3.11-slim` 启动方式，并用等价的本地 Uvicorn 进程跑通了同一演示脚本和 pytest。
+- 未实现鉴权、持久化数据库和跨日排班；报到并发控制是单进程内的锁 + 代次/版本校验，因此 Compose 保持 API 单副本，多 worker/多副本需要外置存储与分布式锁。
+- 本次交付环境仍没有 Docker CLI/守护进程（容器内 `CapEff=0`、无 user namespace、无 `/var/run/docker.sock`），所以未能在此环境真正执行 `docker compose up --build`。已校验 `docker-compose.yml` 可解析、服务/演示/健康检查配置完整，并用与 Dockerfile 完全相同的启动命令（`uvicorn app.main:app --host 0.0.0.0 --port 8000`）在本地实跑：18 个 pytest 全部通过、`scripts/demo.py` 通过、`scripts/try_checkins.sh` 与真实 HTTP 并发压测通过。有 Docker 的环境可直接 `docker compose up --build` 复现。
